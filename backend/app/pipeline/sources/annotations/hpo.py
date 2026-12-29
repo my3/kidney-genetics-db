@@ -1,13 +1,11 @@
 """
 HPO (Human Phenotype Ontology) Annotation Source
 
-Fetches HPO terms and disease associations for genes using the JAX HPO API.
-Supports bulk file download from genes_to_phenotype.txt for fast batch
-processing, with API fallback for genes not in the bulk file.
+HPO terms and disease associations for genes, from the pinned HPO release only
+(genes_to_phenotype.txt + hp.json). A gene missing from genes_to_phenotype.txt has no
+HPO data; the JAX API is not asked, so pinned and live data never mix (#663).
 
-Clinical groups (#338, spec .planning/specs/2026-10-26-hpo-clinical-groups-v2.md)
-are classified from the pinned HPO release only (genes_to_phenotype.txt + hp.json);
-genes from the API fallback get no clinical_group.
+Clinical groups: #338, spec .planning/specs/2026-10-26-hpo-clinical-groups-v2.md.
 """
 
 import asyncio
@@ -308,9 +306,7 @@ class HPOAnnotationSource(BulkDataSourceMixin, BaseAnnotationSource):
     """
     HPO phenotype annotations for genes.
 
-    Uses the JAX HPO API to fetch:
-    1. NCBI Gene ID via gene symbol search
-    2. HPO terms and diseases directly associated with the gene
+    Looks genes up in the pinned genes_to_phenotype.txt by approved symbol.
     """
 
     source_name = "hpo"
@@ -319,9 +315,6 @@ class HPOAnnotationSource(BulkDataSourceMixin, BaseAnnotationSource):
 
     # Cache configuration
     cache_ttl_days = 90
-
-    # API endpoints
-    hpo_api_url = "https://ontology.jax.org/api"
 
     # Bulk download configuration: pinned release (#338)
     # genes_to_phenotype.txt: gene→phenotype associations (~15 MB)
@@ -344,7 +337,7 @@ class HPOAnnotationSource(BulkDataSourceMixin, BaseAnnotationSource):
             self.source_record.description = (
                 "Human phenotype terms and disease associations for genes"
             )
-            self.source_record.base_url = self.hpo_api_url
+            self.source_record.base_url = self.bulk_file_url
             self.session.commit()
         # Descendant sets of the pinned hp.json, built once per run instead of per gene
         self._descendants: dict[str, Any] = {}
@@ -356,7 +349,6 @@ class HPOAnnotationSource(BulkDataSourceMixin, BaseAnnotationSource):
           ncbi_gene_id, gene_symbol, hpo_id, hpo_name, frequency, disease_id
 
         Groups rows by gene_symbol, collecting unique phenotypes and diseases.
-        Field names match the output of ``get_gene_annotations()`` for parity.
         ``disease_terms`` (disease -> term -> frequency weight, excluded terms dropped,
         duplicates take the max) feeds the clinical-group classifier (#338).
         """
@@ -497,140 +489,6 @@ class HPOAnnotationSource(BulkDataSourceMixin, BaseAnnotationSource):
         self._loaded_classifiers[key] = classifier
         return classifier
 
-    async def search_gene_for_ncbi_id(self, gene_symbol: str) -> str | None:
-        """
-        Search for a gene symbol to get its NCBI Gene ID.
-
-        Args:
-            gene_symbol: Human gene symbol (e.g., "ARID1B")
-
-        Returns:
-            NCBI Gene ID (e.g., "2904") or None if not found
-        """
-        await self.apply_rate_limit()
-        client = await self.get_http_client()
-
-        try:
-            # Search for the gene using the gene search endpoint
-            search_url = f"{self.hpo_api_url}/network/search/gene"
-            params = {
-                "q": gene_symbol,
-                "limit": -1,  # Get all results
-            }
-
-            response = await client.get(search_url, params=params, timeout=30.0)
-
-            # An outage must not look like "no match": raise so nothing is stored
-            if response.status_code != 200:
-                logger.sync_error(
-                    f"Gene search failed for {gene_symbol}", status_code=response.status_code
-                )
-                response.raise_for_status()
-                raise RuntimeError(f"HPO gene search returned HTTP {response.status_code}")
-
-            # Parse JSON response
-            data = response.json()
-
-            # The response has a "results" array
-            results = data.get("results", [])
-
-            # Find exact match first
-            for gene_result in results:
-                if gene_result.get("name") == gene_symbol:
-                    # Extract NCBI Gene ID from the id field
-                    # Format is "NCBIGene:12345"
-                    gene_id = str(gene_result.get("id", ""))
-                    if gene_id.startswith("NCBIGene:"):
-                        ncbi_id: str = gene_id.replace("NCBIGene:", "")
-                        logger.sync_info(f"Found NCBI Gene ID for {gene_symbol}", ncbi_id=ncbi_id)
-                        return ncbi_id
-
-            # If no exact match, try case-insensitive match
-            gene_symbol_upper = gene_symbol.upper()
-            for gene_result in results:
-                if str(gene_result.get("name", "")).upper() == gene_symbol_upper:
-                    gene_id = str(gene_result.get("id", ""))
-                    if gene_id.startswith("NCBIGene:"):
-                        ncbi_id = gene_id.replace("NCBIGene:", "")
-                        logger.sync_info(
-                            f"Found NCBI Gene ID (case-insensitive) for {gene_symbol}",
-                            ncbi_id=ncbi_id,
-                        )
-                        return ncbi_id
-
-            logger.sync_warning(f"No NCBI Gene ID found for {gene_symbol}")
-            return None
-
-        except Exception as e:
-            logger.sync_error(
-                "Error searching for NCBI Gene ID", gene_symbol=gene_symbol, error_detail=str(e)
-            )
-            raise
-
-    async def get_gene_annotations(self, ncbi_gene_id: str) -> dict[str, Any] | None:
-        """
-        Get HPO annotations for a gene using its NCBI Gene ID.
-
-        Args:
-            ncbi_gene_id: NCBI Gene ID (e.g., "2904")
-
-        Returns:
-            Dictionary with phenotypes and diseases or None if error
-        """
-        await self.apply_rate_limit()
-        client = await self.get_http_client()
-
-        try:
-            # Get annotations using the NCBI Gene ID
-            annotation_url = f"{self.hpo_api_url}/network/annotation/NCBIGene:{ncbi_gene_id}"
-
-            response = await client.get(annotation_url, timeout=30.0)
-
-            if response.status_code == 404:
-                logger.sync_warning(f"No HPO annotations found for NCBIGene:{ncbi_gene_id}")
-                return {"phenotypes": [], "diseases": []}
-
-            if response.status_code != 200:
-                logger.sync_warning(
-                    "Failed to get HPO annotations",
-                    ncbi_gene_id=ncbi_gene_id,
-                    status_code=response.status_code,
-                )
-                return None
-
-            data = response.json()
-
-            # Extract phenotypes (HPO terms)
-            phenotypes = []
-            for phenotype in data.get("phenotypes", []):
-                phenotypes.append(
-                    {
-                        "id": phenotype.get("id"),
-                        "name": phenotype.get("name"),
-                        "definition": phenotype.get("definition"),
-                    }
-                )
-
-            # Extract diseases
-            diseases = []
-            for disease in data.get("diseases", []):
-                diseases.append(
-                    {
-                        "id": disease.get("id"),
-                        "name": disease.get("name"),
-                        "dbId": disease.get("dbId"),
-                        "db": disease.get("db"),
-                    }
-                )
-
-            return {"phenotypes": phenotypes, "diseases": diseases}
-
-        except Exception as e:
-            logger.sync_error(
-                "Error fetching HPO annotations", ncbi_gene_id=ncbi_gene_id, error_detail=str(e)
-            )
-            return None
-
     async def get_kidney_term_descendants(self) -> set[str]:
         """Configured kidney root terms and their descendants in the pinned hp.json (#365)."""
         if "kidney" not in self._descendants:
@@ -681,15 +539,14 @@ class HPOAnnotationSource(BulkDataSourceMixin, BaseAnnotationSource):
         return descendants_map
 
     async def classify_gene_phenotypes(
-        self, phenotypes: list[dict], disease_terms: dict[str, dict[str, float]] | None = None
+        self, phenotypes: list[dict], disease_terms: dict[str, dict[str, float]]
     ) -> dict[str, Any]:
         """
         Classify phenotypes into clinical, onset, and syndromic groups.
 
         Args:
             phenotypes: List of HPO phenotype dictionaries
-            disease_terms: Pinned-release disease -> term -> frequency weight; without
-                it (API fallback) no clinical_group is produced (#338)
+            disease_terms: Pinned-release disease -> term -> frequency weight
 
         Returns:
             Classification results with scores and confidence
@@ -698,9 +555,8 @@ class HPOAnnotationSource(BulkDataSourceMixin, BaseAnnotationSource):
         phenotype_ids: set[str] = {str(p.get("id")) for p in phenotypes if p.get("id") is not None}
 
         classification: dict[str, Any] = {}
-        if disease_terms is not None:
-            classifier = await self._load_clinical_group_classifier()
-            classification["clinical_group"] = classifier.classify(disease_terms)
+        classifier = await self._load_clinical_group_classifier()
+        classification["clinical_group"] = classifier.classify(disease_terms)
         classification["onset_group"] = await self._classify_onset_group(phenotype_ids)
         classification["syndromic_assessment"] = await self._assess_syndromic_features(
             phenotype_ids
@@ -769,195 +625,69 @@ class HPOAnnotationSource(BulkDataSourceMixin, BaseAnnotationSource):
 
         return result
 
-    async def fetch_annotation(self, gene: Gene) -> dict[str, Any] | None:
-        """Fetch HPO annotation for a gene.
+    async def _build_annotation(self, gene: Gene) -> dict[str, Any]:
+        """Annotation from the pinned release; an absent gene has no HPO data (#663).
 
-        Tries bulk data first, then falls back to API.
+        Call only after ``_load_clinical_group_classifier``, which raises unless the
+        pinned rows are loaded, so a failed download is never stored as "no HPO data".
         """
-        try:
-            ncbi_gene_id = None
-            phenotypes: list[dict[str, Any]] = []
-            diseases: list[dict[str, Any]] = []
-            disease_terms: dict[str, dict[str, float]] = {}
+        record = self.lookup_gene(gene.approved_symbol) or {}
+        phenotypes = record.get("phenotypes", [])
+        diseases = record.get("diseases", [])
+        kidney_phenotypes = await self.filter_kidney_phenotypes(phenotypes) if phenotypes else []
+        classification = (
+            await self.classify_gene_phenotypes(phenotypes, record.get("disease_terms", {}))
+            if phenotypes
+            else {}
+        )
+        return {
+            "gene_symbol": gene.approved_symbol,
+            "ncbi_gene_id": record.get("ncbi_gene_id"),
+            "has_hpo_data": len(phenotypes) > 0 or len(diseases) > 0,
+            "phenotypes": phenotypes,
+            "phenotype_count": len(phenotypes),
+            "diseases": diseases,
+            "disease_count": len(diseases),
+            "kidney_phenotypes": kidney_phenotypes,
+            "kidney_phenotype_count": len(kidney_phenotypes),
+            "has_kidney_phenotype": len(kidney_phenotypes) > 0,
+            "classification": classification,
+            "last_updated": datetime.now(timezone.utc).isoformat(),
+        }
 
-            # Pinned files are required; raises here (nothing written) if unavailable
+    async def fetch_annotation(self, gene: Gene) -> dict[str, Any] | None:
+        """Fetch the HPO annotation for a gene; None if the pinned files are unusable."""
+        try:
             await self._load_clinical_group_classifier()
-
-            # Try bulk lookup first
-            if self._bulk_data is not None and gene.approved_symbol:
-                bulk_result = self.lookup_gene(gene.approved_symbol)
-                if bulk_result is not None:
-                    ncbi_gene_id = bulk_result.get("ncbi_gene_id")
-                    phenotypes = bulk_result.get("phenotypes", [])
-                    diseases = bulk_result.get("diseases", [])
-                    disease_terms = bulk_result.get("disease_terms", {})
-
-            # Fall back to API if no bulk data
-            if not phenotypes:
-                api_result = await self._fetch_via_api(gene)
-                if api_result is None:
-                    return None
-                return api_result
-
-            # Build annotation from bulk data (same structure as API path)
-            kidney_phenotypes = await self.filter_kidney_phenotypes(phenotypes)
-
-            classification = {}
-            if phenotypes:
-                classification = await self.classify_gene_phenotypes(phenotypes, disease_terms)
-
-            return {
-                "gene_symbol": gene.approved_symbol,
-                "ncbi_gene_id": ncbi_gene_id,
-                "has_hpo_data": len(phenotypes) > 0 or len(diseases) > 0,
-                "phenotypes": phenotypes,
-                "phenotype_count": len(phenotypes),
-                "diseases": diseases,
-                "disease_count": len(diseases),
-                "kidney_phenotypes": kidney_phenotypes,
-                "kidney_phenotype_count": len(kidney_phenotypes),
-                "has_kidney_phenotype": len(kidney_phenotypes) > 0,
-                "classification": classification,
-                "last_updated": datetime.now(timezone.utc).isoformat(),
-            }
-
-        except Exception as e:
-            logger.sync_error(f"Error fetching HPO annotation for {gene.approved_symbol}: {str(e)}")
-            self._mark_failed(gene)
-            return None
-
-    async def _fetch_via_api(self, gene: Gene) -> dict[str, Any] | None:
-        """Fetch HPO data via API (original implementation)."""
-        try:
-            ncbi_gene_id = await self.search_gene_for_ncbi_id(gene.approved_symbol)
-
-            if not ncbi_gene_id:
-                return {
-                    "gene_symbol": gene.approved_symbol,
-                    "ncbi_gene_id": None,
-                    "has_hpo_data": False,
-                    "phenotypes": [],
-                    "phenotype_count": 0,
-                    "diseases": [],
-                    "disease_count": 0,
-                    "kidney_phenotypes": [],
-                    "kidney_phenotype_count": 0,
-                    "has_kidney_phenotype": False,
-                    "classification": {},
-                    "classification_confidence": "none",
-                    "last_updated": datetime.now(timezone.utc).isoformat(),
-                }
-
-            annotations = await self.get_gene_annotations(ncbi_gene_id)
-            if annotations is None:  # an error; "no annotations" is an empty dict of lists
-                self._mark_failed(gene)
-                return None
-
-            phenotypes = annotations.get("phenotypes", [])
-            diseases = annotations.get("diseases", [])
-            kidney_phenotypes = await self.filter_kidney_phenotypes(phenotypes)
-
-            classification = {}
-            if phenotypes:
-                classification = await self.classify_gene_phenotypes(phenotypes)
-
-            return {
-                "gene_symbol": gene.approved_symbol,
-                "ncbi_gene_id": ncbi_gene_id,
-                "has_hpo_data": len(phenotypes) > 0 or len(diseases) > 0,
-                "phenotypes": phenotypes,
-                "phenotype_count": len(phenotypes),
-                "diseases": diseases,
-                "disease_count": len(diseases),
-                "kidney_phenotypes": kidney_phenotypes,
-                "kidney_phenotype_count": len(kidney_phenotypes),
-                "has_kidney_phenotype": len(kidney_phenotypes) > 0,
-                "classification": classification,
-                "last_updated": datetime.now(timezone.utc).isoformat(),
-            }
-
+            return await self._build_annotation(gene)
         except Exception as e:
             logger.sync_error(f"Error fetching HPO annotation for {gene.approved_symbol}: {str(e)}")
             self._mark_failed(gene)
             return None
 
     async def fetch_batch(self, genes: list[Gene]) -> dict[int, dict[str, Any]]:
-        """Fetch annotations for multiple genes.
-
-        Loads bulk data once, then does fast local lookups. Falls back to
-        API for genes not found in the bulk file.
-        """
+        """Fetch annotations for multiple genes with local lookups in the pinned release."""
         # Pinned genes_to_phenotype.txt + hp.json are required: fail before writing (#338)
         await self._load_clinical_group_classifier()
 
         results: dict[int, dict[str, Any]] = {}
-        api_fallback_genes: list[Gene] = []
-
-        # Fast bulk lookups (still need classification per gene)
         for gene in genes:
             # Classification is CPU-bound with no real await; yield so ~3k genes (~25 s)
             # do not hold the API's event loop in one stretch (#363)
             await asyncio.sleep(0)
-            if self._bulk_data is not None and gene.approved_symbol:
-                bulk_result = self.lookup_gene(gene.approved_symbol)
-                if bulk_result is not None:
-                    try:
-                        phenotypes = bulk_result.get("phenotypes", [])
-                        diseases = bulk_result.get("diseases", [])
-                        kidney_phenotypes = await self.filter_kidney_phenotypes(phenotypes)
-                        classification = {}
-                        if phenotypes:
-                            classification = await self.classify_gene_phenotypes(
-                                phenotypes, bulk_result.get("disease_terms", {})
-                            )
+            try:
+                results[gene.id] = await self._build_annotation(gene)
+            except Exception as e:
+                # The caller retries this gene through fetch_annotation
+                logger.sync_warning(
+                    f"HPO bulk classification failed for {gene.approved_symbol}: {e}"
+                )
 
-                        results[gene.id] = {
-                            "gene_symbol": gene.approved_symbol,
-                            "ncbi_gene_id": bulk_result.get("ncbi_gene_id"),
-                            "has_hpo_data": len(phenotypes) > 0 or len(diseases) > 0,
-                            "phenotypes": phenotypes,
-                            "phenotype_count": len(phenotypes),
-                            "diseases": diseases,
-                            "disease_count": len(diseases),
-                            "kidney_phenotypes": kidney_phenotypes,
-                            "kidney_phenotype_count": len(kidney_phenotypes),
-                            "has_kidney_phenotype": len(kidney_phenotypes) > 0,
-                            "classification": classification,
-                            "last_updated": datetime.now(timezone.utc).isoformat(),
-                        }
-                        continue
-                    except Exception as e:
-                        # Not the API: it lacks the pinned data for clinical groups (#338);
-                        # the caller retries this gene through fetch_annotation.
-                        logger.sync_warning(
-                            f"HPO bulk classification failed for {gene.approved_symbol}: {e}"
-                        )
-                        continue
-            api_fallback_genes.append(gene)
-
-        if api_fallback_genes:
-            logger.sync_info(
-                "HPO bulk miss, falling back to API",
-                bulk_hits=len(results),
-                api_fallback=len(api_fallback_genes),
-            )
-
-        # API fallback for misses
-        batch_size = 10
-        for i in range(0, len(api_fallback_genes), batch_size):
-            batch = api_fallback_genes[i : i + batch_size]
-            tasks = [self._fetch_via_api(gene) for gene in batch]
-            batch_results = await asyncio.gather(*tasks, return_exceptions=True)
-
-            for gene, result in zip(batch, batch_results, strict=False):
-                if isinstance(result, Exception):
-                    logger.sync_error(f"Failed to fetch HPO for {gene.approved_symbol}: {result}")
-                elif isinstance(result, dict):
-                    results[gene.id] = result
-
-            if i + batch_size < len(api_fallback_genes):
-                await asyncio.sleep(0.2)
-
+        logger.sync_info(
+            "HPO annotations built from the pinned release",
+            genes=len(results),
+            without_hpo_data=sum(not r["has_hpo_data"] for r in results.values()),
+        )
         return results
 
     def _is_valid_annotation(self, annotation_data: dict) -> bool:

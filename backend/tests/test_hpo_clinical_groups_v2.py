@@ -321,13 +321,17 @@ async def test_unparseable_hp_json_fails(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_missing_genes_to_phenotype_fails_instead_of_api_fallback(tmp_path):
+async def test_missing_genes_to_phenotype_is_not_stored_as_no_hpo_data():
     source = HPOAnnotationSource(MagicMock())
     source.ensure_bulk_data_loaded = AsyncMock(side_effect=OSError("download failed"))
-    source._fetch_via_api = AsyncMock()
+    source.store_annotation = MagicMock()
+    cache = MagicMock(get=AsyncMock(return_value=None), set=AsyncMock())
     with pytest.raises(OSError):
         await source.fetch_batch([_gene()])
-    source._fetch_via_api.assert_not_called()
+    with patch("app.pipeline.sources.annotations.base.get_cache_service", return_value=cache):
+        assert await source.update_gene(_gene()) is False
+    source.store_annotation.assert_not_called()
+    assert source.failed_gene_ids == {1}
 
 
 @pytest.mark.asyncio
@@ -386,41 +390,29 @@ async def test_corrupted_cached_hp_json_raises_and_is_deleted(tmp_path):
     assert not cached.exists()
 
 
-def _jax_source(response: MagicMock) -> HPOAnnotationSource:
+@pytest.mark.asyncio
+async def test_gene_missing_from_bulk_file_is_no_hpo_data_without_a_request():
+    """#663: the API has nothing for these genes, and asking weekly got us rate limited."""
     source = HPOAnnotationSource(MagicMock())
-    source.apply_rate_limit = AsyncMock()
-    source.get_http_client = AsyncMock(return_value=MagicMock(get=AsyncMock(return_value=response)))
-    source._load_clinical_group_classifier = AsyncMock()
-    source._bulk_data = {}
-    return source
+    source._bulk_data = source.parse_bulk_file(FIXTURES / "genes_to_phenotype_golden.tsv")
+    source.ensure_bulk_data_loaded = AsyncMock()
+    source._download_hp_json = AsyncMock(return_value=FIXTURES / "hp_golden_subset.json")
+    missing = MagicMock(id=2, approved_symbol="MAPK8", hgnc_id="HGNC:6881")
+    # Term lists of the config are not all in the golden hp.json subset
+    source._descendants = {"kidney": set(), "onset_groups": {}, "syndromic_indicators": {}}
 
+    with patch("httpx.AsyncClient.send", AsyncMock(side_effect=AssertionError("request"))) as send:
+        batch = await source.fetch_batch([_gene(), missing])
+        single = await source.fetch_annotation(missing)
 
-@pytest.mark.asyncio
-async def test_jax_outage_is_not_stored_as_no_hpo_data():
-    import httpx
-
-    request = httpx.Request("GET", "https://ontology.jax.org/api/network/search/gene")
-    source = _jax_source(httpx.Response(503, request=request))
-    source.store_annotation = MagicMock()
-    cache = MagicMock(get=AsyncMock(return_value=None), set=AsyncMock())
-    with (
-        patch("app.core.retry_utils.asyncio.sleep", AsyncMock()),
-        patch("app.pipeline.sources.annotations.base.get_cache_service", return_value=cache),
-    ):
-        assert await source.fetch_annotation(_gene()) is None
-        assert await source.update_gene(_gene()) is False
-    source.store_annotation.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_jax_genuine_no_match_is_stored_as_no_hpo_data():
-    import httpx
-
-    request = httpx.Request("GET", "https://ontology.jax.org/api/network/search/gene")
-    source = _jax_source(httpx.Response(200, json={"results": []}, request=request))
-    result = await source.fetch_annotation(_gene())
-    assert result["has_hpo_data"] is False
-    assert result["classification"] == {}
+    send.assert_not_called()
+    assert batch[1]["has_hpo_data"] is True
+    assert batch[1]["classification"]["clinical_group"]["primary"] is not None
+    for result in (batch[2], single):  # stored, so the gene is not retried as missed
+        assert result["has_hpo_data"] is False
+        assert result["phenotypes"] == result["diseases"] == result["kidney_phenotypes"] == []
+        assert result["classification"] == {}
+    assert source.failed_gene_ids == frozenset()
 
 
 @pytest.mark.asyncio

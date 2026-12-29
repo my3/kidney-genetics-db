@@ -5,6 +5,12 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/). Releases before 0.34.0 are described
 in the GitHub release notes.
 
+## [Unreleased]
+
+### Fixed
+
+- **HPO annotations**: The weekly run no longer asks the HPO API for genes that are missing from the pinned HPO release, which got it rate limited. These genes are stored as having no HPO data.
+
 ## [0.39.1] - 2026-12-28
 
 Backend and frontend 0.39.1; MCP server 1.0.1.
